@@ -2,7 +2,6 @@ import os
 import utils
 import pandas as pd
 from torch.utils.data import DataLoader
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 import torch
 from tqdm import tqdm
 
@@ -11,10 +10,6 @@ utils.hf_login("HF_TOKEN")
 
 #### DEFINE PARAMS #####
 BATCH_SIZE = 32
-# Quantization config
-quantization_config = BitsAndBytesConfig(
-    load_in_8bit=True
-)
 
 ###### DEFINE MODELS #######
 model_ids = [
@@ -22,7 +17,10 @@ model_ids = [
     'meta-llama/Llama-3.1-8B-Instruct',
     'meta-llama/Llama-3.2-3B-Instruct',
     'mistralai/Mistral-7B-Instruct-v0.3',
-    'microsoft/Phi-4-mini-instruct'
+    'microsoft/Phi-4-mini-instruct',
+    'Qwen/Qwen3.5-9B',
+    'google/gemma-4-E4B-it',
+    'mistralai/Ministral-3-8B-Instruct-2512-BF16',
 ]
 
 ##### LOAD DATASETS #####
@@ -43,21 +41,20 @@ datasets = [
 
 # LOOP OVER EACH MODEL FOR EVALUATION
 for model_id in model_ids:
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        device_map="auto",
-        quantization_config=quantization_config,
-        attn_implementation="eager"
-        )
 
-    # Add padding token to the tokenizer
-    tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "left"
+    # Skip models that are already done, before loading them
+    is_model_finished = all(
+        utils.is_finished(
+            utils.create_checkpoint_path(params={'model_id': model_id, 'dataset_type': dataset_name,
+                                                 'training_mode': 'zero_shot', 'seed_idx': None}),
+            len(dataset))
+        for dataset_name, dataset in datasets
+    )
+    if is_model_finished:
+        print(f"{model_id}: already done, skipping")
+        continue
 
-    # Change the model to evaluation mode
-    model.eval()
-    model.config.use_cache = True
+    model, tokenizer = utils.load_model(model_id)
 
     # LOOP OVER DATASETS - EXAMPLE SETS
     for dataset_name, dataset in datasets:
@@ -70,13 +67,21 @@ for model_id in model_ids:
             'seed_idx': None
         }
         checkpoint_path = utils.create_checkpoint_path(params=checkpoint_params)
+        if utils.is_finished(checkpoint_path, len(dataset)):
+            continue
 
         # Find the max_length for tokenization to avoid wasting computing.
         safe_max_length = utils.find_max_length(dataset, tokenizer=tokenizer, dataset_type=dataset_name,
                                                 examples=None, kind='zero_shot')
 
+        # Load checkpoint if it exists and continue with the questions that are left.
+        # This way BATCH_SIZE can change between runs.
+        predicted_labels, gold_labels, all_probs, all_log_scores, _ = utils.load_checkpoint(checkpoint_path=checkpoint_path)
+        remaining_questions = dataset.iloc[len(predicted_labels):]
+        labels = utils.get_labels(dataset_name)
+
         # Define dataset and create a dataloader.
-        dataset_test = utils.MyDataset(dataframe=dataset,
+        dataset_test = utils.MyDataset(dataframe=remaining_questions,
                                                 examples=None,
                                                 tokenizer=tokenizer,
                                                 dataset_type=dataset_name,
@@ -86,23 +91,15 @@ for model_id in model_ids:
 
         dataloader = DataLoader(dataset_test, batch_size=BATCH_SIZE, shuffle=False)
 
-        # Load checkpoint if it exists
-        predicted_labels, gold_labels, all_probs, start_batch = utils.load_checkpoint(checkpoint_path=checkpoint_path)
-        labels = utils.get_labels(dataset_name)
-
         # Loop over the batches
         with torch.no_grad():
             for i, batch in enumerate(tqdm(dataloader, desc="Evaluating", unit="batch")):
-
-                # Continue from last checkpoint
-                if i < start_batch:
-                    continue
 
                 input_ids_batch = batch["input_ids"].to(model.device) # Move to GPU
                 attention_mask_batch = batch["attention_mask"].to(model.device) # Move to GPU
                 gold_labels_batch = batch["labels"] # Keep to CPU
 
-                batch_probs = utils.get_model_probs(batch_input_ids=input_ids_batch,
+                batch_probs, batch_log_scores = utils.get_model_probs(batch_input_ids=input_ids_batch,
                                             batch_attention_mask=attention_mask_batch,
                                             dataset_type=dataset_name,
                                             model=model,
@@ -114,12 +111,18 @@ for model_id in model_ids:
                 predicted_labels.extend(batch_pred_labels)
                 gold_labels.extend(gold_labels_batch)
                 all_probs.extend(batch_probs.cpu().tolist())
+                all_log_scores.extend(batch_log_scores.cpu().tolist())
 
                 # Save checkpoint
                 if i % 50 == 0 or i == len(dataloader) - 1:
                     torch.save({"predicted_labels": predicted_labels,
                                 "gold_labels": gold_labels,
                                 'all_probs': all_probs,
+                                'all_log_scores': all_log_scores,
                                 "batch_no": i+1}, checkpoint_path)
 
                     print(f"Checkpoint saved: {i+1}, {checkpoint_path}")
+
+    # Free the GPU for the next model
+    del model
+    torch.cuda.empty_cache()

@@ -1,21 +1,14 @@
 import os
 import utils
-import numpy as np
 import pandas as pd
-from torch.utils.data import DataLoader
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 import torch
-from tqdm import tqdm
 
 os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
 utils.hf_login("HF_TOKEN")
 
 #### DEFINE PARAMS #####
-BATCH_SIZE = 32
-# Quantization config
-quantization_config = BitsAndBytesConfig(
-    load_in_8bit=True
-)
+BATCH_SIZE = 32  # Lower it if the GPU runs out of memory
+ONLY_ONE_SHOT = False  # Set to True to run only the one-shot setups
 
 ###### DEFINE MODELS #######
 model_ids = [
@@ -23,7 +16,10 @@ model_ids = [
     'meta-llama/Llama-3.1-8B-Instruct',
     'meta-llama/Llama-3.2-3B-Instruct',
     'mistralai/Mistral-7B-Instruct-v0.3',
-    'microsoft/Phi-4-mini-instruct'
+    'microsoft/Phi-4-mini-instruct',
+    'Qwen/Qwen3.5-9B',
+    'google/gemma-4-E4B-it',
+    'mistralai/Ministral-3-8B-Instruct-2512-BF16',
 ]
 
 ##### LOAD DEMONSTRATION EXAMPLES SETS #######
@@ -56,22 +52,25 @@ dataset_examples = [
 
 # LOOP OVER EACH MODEL FOR EVALUATION
 for model_id in model_ids:
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        device_map="auto",
-        quantization_config=quantization_config,
-        attn_implementation="eager",
-        dtype=torch.float16
-        )
 
-    # Add padding token to the tokenizer
-    tokenizer.pad_token = tokenizer.eos_token
-    tokenizer.padding_side = "left"
+    # Skip models that are already done, before loading them
+    unfinished_setups = 0
+    for dataset_name, dataset, example_sets in dataset_examples:
+        labels = utils.get_labels(dataset_name)
+        shot_names = [f"1shot_{label}" for label in labels]
+        if not ONLY_ONE_SHOT:
+            shot_names += [f"{size}shot" for size in sorted(set([len(labels), 3, 5, 8, 10, 15]))]
+        for seed_idx in range(len(example_sets)):
+            for shot_name in shot_names:
+                checkpoint_path = utils.create_checkpoint_path(params={'model_id': model_id, 'dataset_type': dataset_name,
+                                                                       'training_mode': shot_name, 'seed_idx': seed_idx})
+                unfinished_setups += not utils.is_finished(checkpoint_path, len(dataset))
+    if unfinished_setups == 0:
+        print(f"{model_id}: already done, skipping")
+        continue
+    print(f"{model_id}: {unfinished_setups} setups to run")
 
-    # Change the model to evaluation mode
-    model.eval()
-    model.config.use_cache = True
+    model, tokenizer = utils.load_model(model_id, dtype=torch.float16)
 
     # LOOP OVER DATASETS - EXAMPLE SETS
     for dataset_name, dataset, example_sets in dataset_examples:
@@ -88,6 +87,9 @@ for model_id in model_ids:
                 **{f"{size}shot": ids for size, ids in nested.items()}
             }
 
+            if ONLY_ONE_SHOT:
+                all_shots = {shot_name: shot_examples for shot_name, shot_examples in all_shots.items() if shot_name.startswith("1shot")}
+
             # LOOP OVER NUMBER OF EXAMPLES
             for shot_name, shot_examples in all_shots.items():
                 
@@ -99,6 +101,8 @@ for model_id in model_ids:
                     "seed_idx": seed_idx
                 }
                 checkpoint_path = utils.create_checkpoint_path(params=checkpoint_params)
+                if utils.is_finished(checkpoint_path, len(dataset)):
+                    continue
 
                 # Make examples for prompt
                 sentence1, sentence2, _ = utils.get_sentence_fields(dataset_name)
@@ -106,55 +110,23 @@ for model_id in model_ids:
                 for i, (_, row) in enumerate(shot_examples.iterrows()):
                     prompt_examples += f"Example {i+1}\n{sentence1}: {row[sentence1.lower()]}\n{sentence2}: {row[sentence2.lower()]}\nAnswer: {row['label']}\n\n"
 
-                # Find the max_length for tokenization to avoid wasting computing.
-                safe_max_length = utils.find_max_length(dataset, tokenizer=tokenizer, dataset_type=dataset_name,
-                                                         examples=prompt_examples, kind='few_shot')
-
-                # Define dataset and create a dataloader.
-                dataset_test = utils.MyDataset(dataframe=dataset,
-                                                examples=prompt_examples,
-                                                tokenizer=tokenizer,
-                                                dataset_type=dataset_name,
-                                                prompt_max_length=safe_max_length,
-                                                label_max_length=3,
-                                                kind='few_shot')
-
-                dataloader = DataLoader(dataset_test, batch_size=BATCH_SIZE, shuffle=False)
-
-                # Load checkpoint if it exists
-                predicted_labels, gold_labels, all_probs, start_batch = utils.load_checkpoint(checkpoint_path=checkpoint_path)
+                print(f"{model_id} {dataset_name} seed {seed_idx} {shot_name}")
+                probs, log_scores = utils.score_with_shared_examples(dataset=dataset,
+                                                                     examples=prompt_examples,
+                                                                     dataset_type=dataset_name,
+                                                                     model=model,
+                                                                     tokenizer=tokenizer,
+                                                                     batch_size=BATCH_SIZE)
                 labels = utils.get_labels(dataset_name)
 
-                # Loop over the batches
-                with torch.no_grad():
-                    for i, batch in enumerate(tqdm(dataloader, desc="Evaluating", unit="batch")):
+                # Each setup is saved once it is complete. After a crash only the current setup is lost.
+                # Written to a temporary file first, so a crash while saving leaves no broken checkpoint.
+                torch.save({"predicted_labels": [labels[label_number] for label_number in probs.argmax(dim=1)],
+                            "gold_labels": dataset['label'].tolist(),
+                            'all_probs': probs.tolist(),
+                            'all_log_scores': log_scores.tolist()}, checkpoint_path + '.tmp')
+                os.replace(checkpoint_path + '.tmp', checkpoint_path)
 
-                        # Continue from last checkpoint
-                        if i < start_batch:
-                            continue
-
-                        input_ids_batch = batch["input_ids"].to(model.device) # Move to GPU
-                        attention_mask_batch = batch["attention_mask"].to(model.device) # Move to GPU
-                        gold_labels_batch = batch["labels"] # Keep to CPU
-
-                        batch_probs = utils.get_model_probs(batch_input_ids=input_ids_batch,
-                                                    batch_attention_mask=attention_mask_batch,
-                                                    dataset_type=dataset_name,
-                                                    model=model,
-                                                    tokenizer=tokenizer)
-
-                        batch_pred_indices = torch.argmax(batch_probs, dim=1)
-                        batch_pred_labels = [labels[i] for i in batch_pred_indices]
-
-                        predicted_labels.extend(batch_pred_labels)
-                        gold_labels.extend(gold_labels_batch)
-                        all_probs.extend(batch_probs.cpu().tolist())
-
-                        # Save checkpoint
-                        if i % 50 == 0 or i == len(dataloader) - 1:
-                            torch.save({"predicted_labels": predicted_labels,
-                                        "gold_labels": gold_labels,
-                                        'all_probs': all_probs,
-                                        "batch_no": i+1}, checkpoint_path)
-
-                            print(f"Checkpoint saved: {i+1}, {checkpoint_path}")
+    # Free the GPU for the next model
+    del model
+    torch.cuda.empty_cache()

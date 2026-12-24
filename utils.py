@@ -1,3 +1,4 @@
+import copy
 import matplotlib.pyplot as plt
 import torch
 import os
@@ -5,10 +6,12 @@ import numpy
 import pandas
 from typing import Any, Tuple, List
 from huggingface_hub import login
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
 from torch.utils.data import Dataset
 import torch.nn.functional as F
 from sklearn.metrics import accuracy_score, f1_score, confusion_matrix, matthews_corrcoef, cohen_kappa_score, ConfusionMatrixDisplay, recall_score, precision_score
 from collections import defaultdict, deque
+from tqdm import tqdm
 
 def parse_shot_name(shot_name):
     if '_' in shot_name:
@@ -93,7 +96,8 @@ def get_lengths(df: pandas.DataFrame, tokenizer: Any, dataset_type: str, example
         formatted_prompt = tokenizer.apply_chat_template(
             messages,
             tokenize=False,
-            add_generation_prompt=True
+            add_generation_prompt=True,
+            enable_thinking=False  # ignored by models without a thinking mode
         )
         
         # Now tokenize the formatted prompt without padding
@@ -256,7 +260,7 @@ def test_run(model: Any, dataloader: Any, tokenizer: Any, dataset_type: str) -> 
     attention_mask_batch = batch["attention_mask"].to(model.device) # Move to GPU
     gold_labels_batch = batch["labels"] # Keep to CPU
 
-    batch_probs = get_model_probs(batch_input_ids=input_ids_batch,
+    batch_probs, _ = get_model_probs(batch_input_ids=input_ids_batch,
                                   batch_attention_mask=attention_mask_batch,
                                   dataset_type=dataset_type,
                                   model=model,
@@ -285,6 +289,9 @@ def load_checkpoint(checkpoint_path):
         A list with the gold labels.
     all_probs: list
         A list of lists with the probabilities per label
+    all_log_scores: list
+        A list of lists with the summed log-probabilities per label, before normalizing.
+        Empty for checkpoints saved before this was added.
     start_batch: int
         The batch where the evaluation will continue from.
     """
@@ -293,13 +300,25 @@ def load_checkpoint(checkpoint_path):
         predicted_labels = checkpoint["predicted_labels"]
         gold_labels = checkpoint["gold_labels"]
         all_probs = checkpoint['all_probs']
+        all_log_scores = checkpoint.get('all_log_scores', [])
         start_batch = checkpoint['batch_no']
         print(f"Checkpoint found.")
     else:
-        gold_labels, predicted_labels, all_probs = [], [], []
+        gold_labels, predicted_labels, all_probs, all_log_scores = [], [], [], []
         start_batch = 0
         print("No checkpoint found.")
-    return predicted_labels, gold_labels, all_probs, start_batch
+    return predicted_labels, gold_labels, all_probs, all_log_scores, start_batch
+
+
+def is_finished(checkpoint_path: str, dataset_length: int) -> bool:
+    """
+    Checks if a checkpoint of the fixed code exists and has a prediction for every example of the dataset.
+    """
+    if not os.path.exists(checkpoint_path):
+        return False
+    checkpoint = torch.load(checkpoint_path)
+    # Checkpoints from before the attention mask fix have no 'all_log_scores', so they count as not finished
+    return 'all_log_scores' in checkpoint and len(checkpoint["predicted_labels"]) == dataset_length
 
 
 def hf_login(token_name: str = "HF_TOKEN") -> None:
@@ -438,13 +457,15 @@ class MyDataset(Dataset):
         raw_prompt_string = self.tokenizer.apply_chat_template(
             messages,
             tokenize=False,
-            add_generation_prompt=True
+            add_generation_prompt=True,
+            enable_thinking=False  # ignored by models without a thinking mode
         )
 
         encoding = self.tokenizer.apply_chat_template(
                 messages,
                 tokenize=True,
                 add_generation_prompt=True,
+                enable_thinking=False,
                 truncation=True,
                 padding="max_length",
                 max_length=self.prompt_max_length,
@@ -531,7 +552,6 @@ def create_checkpoint_path(params: dict) -> str:
         os.makedirs(checkpoint_dir, exist_ok=True)
         checkpoint_path = os.path.join(checkpoint_dir, filename)
 
-    print('Saving to:', checkpoint_path)
     return checkpoint_path
 
 
@@ -562,63 +582,161 @@ def get_labels(dataset_type: str) -> List[str]:
 
 
 def get_model_probs(batch_input_ids: torch.Tensor, batch_attention_mask: torch.Tensor,
-                    model: Any, tokenizer: Any, dataset_type: str) -> torch.Tensor:
+                    model: Any, tokenizer: Any, dataset_type: str) -> Tuple[torch.Tensor, torch.Tensor]:
     """
-    Gets as input a batch and gives as output the probabilities of each label.
-    This version uses past_key_values to avoid recomputing the prompt for every label token.
+    Scores every label for each prompt of the batch.
+
+    The prompt runs through the model once. Each label then continues from a copy of the cache, with an
+    attention mask that keeps hiding the padding of the prompt.
+
+    Returns
+    -------
+    Tuple[torch.Tensor, torch.Tensor]
+        - probs: The normalized probability of each label, (batch size, number of labels)
+        - log_scores: The summed log-probability of the tokens of each label, before normalizing
     """
-    dataset_type = dataset_type.split('_')[0]
     labels = get_labels(dataset_type=dataset_type)
     batch_size = batch_input_ids.size(0)
-
-    # Tokenize target labels
+    device = batch_input_ids.device
     label_ids = [tokenizer.encode(label, add_special_tokens=False) for label in labels]
 
-    log_p_list = []
+    label_scores = []
+    with torch.no_grad():
+        prompt_outputs = model(input_ids=batch_input_ids, attention_mask=batch_attention_mask, use_cache=True, logits_to_keep=1)
+        first_token_log_probs = F.log_softmax(prompt_outputs.logits[:, -1, :].float(), dim=-1)
 
-    # Loop over each label
-    for label_tokens in label_ids:
-        log_p = torch.zeros(batch_size, device=batch_input_ids.device, dtype=torch.float32)
+        for label_tokens in label_ids:
+            label_score = first_token_log_probs[:, label_tokens[0]].clone()
 
-        with torch.no_grad():
-            # Run the prompt once
-            outputs = model(
-                input_ids=batch_input_ids,
-                attention_mask=batch_attention_mask,
-                use_cache=True,
-                logits_to_keep=1
-            )
+            # Labels with more than one token: feed all tokens but the last and score the ones that follow
+            if len(label_tokens) > 1:
+                previous_tokens = torch.tensor([label_tokens[:-1]] * batch_size, device=device)
+                label_mask = torch.ones_like(previous_tokens, dtype=batch_attention_mask.dtype)
+                label_outputs = model(input_ids=previous_tokens,
+                                      attention_mask=torch.cat([batch_attention_mask, label_mask], dim=1),
+                                      past_key_values=copy.deepcopy(prompt_outputs.past_key_values),
+                                      use_cache=True)
+                next_log_probs = F.log_softmax(label_outputs.logits.float(), dim=-1)
+                for position, token_id in enumerate(label_tokens[1:]):
+                    label_score += next_log_probs[:, position, token_id]
 
-            past = outputs.past_key_values
-            next_token_logits = outputs.logits[:, -1, :]
+            label_scores.append(label_score)
 
-            # Loop over each token in the label
-            for tid in label_tokens:
-                log_probs = F.log_softmax(next_token_logits.float(), dim=-1)
-                log_p += log_probs[:, tid]
+    log_scores = torch.stack(label_scores, dim=1)
+    if not torch.isfinite(log_scores).all():
+        raise ValueError("Some scores are not numbers. The model may not work in float16.")
+    probs = torch.softmax(log_scores, dim=1)
+    return probs, log_scores
 
-                # feed only the current token
-                tid_batch = torch.full(
-                    (batch_size, 1),
-                    tid,
-                    device=batch_input_ids.device,
-                    dtype=batch_input_ids.dtype
-                )
 
-                outputs = model(
-                    input_ids=tid_batch,
-                    past_key_values=past,
-                    use_cache=True,
-                    logits_to_keep=1
-                )
+def score_with_shared_examples(dataset: pandas.DataFrame, examples: str, dataset_type: str, model: Any,
+                               tokenizer: Any, batch_size: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Same scores as get_model_probs, for a whole few-shot setup at once and without any padding.
 
-                past = outputs.past_key_values
-                next_token_logits = outputs.logits[:, -1, :]
+    All prompts of a setup start with the same demonstration examples, so that part runs through the model
+    once and every batch continues from a copy of its cache. Each batch has only prompts of the same length,
+    so nothing needs padding.
 
-        log_p_list.append(log_p)
+    Returns
+    -------
+    Tuple[torch.Tensor, torch.Tensor]
+        probs and log_scores as in get_model_probs, in the order of the dataset
+    """
+    labels = get_labels(dataset_type=dataset_type)
+    label_ids = [tokenizer.encode(label, add_special_tokens=False) for label in labels]
 
-    # Normalize across labels
-    log_p_tensor = torch.stack(log_p_list).float()
-    log_p_tensor -= torch.logsumexp(log_p_tensor, dim=0, keepdim=True)
-    probs = torch.exp(log_p_tensor.T)
-    return probs
+    prompts = [
+        tokenizer.apply_chat_template(make_prompt(row, dataset_type, 'few_shot', examples), tokenize=False,
+                                      add_generation_prompt=True, enable_thinking=False)
+        for _, row in dataset.iterrows()
+    ]
+    prompt_ids = tokenizer(prompts, add_special_tokens=False)["input_ids"]
+
+    # Cut the longest 0.2% of the prompts, exactly as compute_safe_max_length and MyDataset do
+    max_length = int(numpy.percentile([len(ids) for ids in prompt_ids], 100 * (1 - 0.002)))
+    if tokenizer.truncation_side == 'left':
+        prompt_ids = [ids[-max_length:] for ids in prompt_ids]
+    else:
+        prompt_ids = [ids[:max_length] for ids in prompt_ids]
+
+    # The tokens that all prompts share. The first and last in sorted order differ the earliest.
+    first_prompt, last_prompt = min(prompt_ids), max(prompt_ids)
+    shared_length = 0
+    while shared_length < min(len(first_prompt), len(last_prompt)) and first_prompt[shared_length] == last_prompt[shared_length]:
+        shared_length += 1
+    # Every prompt needs at least one token of its own
+    shared_length = min(shared_length, min(len(ids) for ids in prompt_ids) - 1)
+
+    rows_by_length = defaultdict(list)
+    for row_number, ids in enumerate(prompt_ids):
+        rows_by_length[len(ids)].append(row_number)
+    # Longest first, so that if the GPU memory is not enough it fails at the start
+    batches = [
+        rows[start:start + batch_size]
+        for _, rows in sorted(rows_by_length.items(), reverse=True)
+        for start in range(0, len(rows), batch_size)
+    ]
+
+    log_scores = torch.zeros(len(prompt_ids), len(labels))
+    with torch.no_grad():
+        shared_tokens = torch.tensor([first_prompt[:shared_length]], device=model.device)
+        shared_cache = model(input_ids=shared_tokens, use_cache=True, logits_to_keep=1).past_key_values
+
+        for rows in tqdm(batches, desc="Evaluating", unit="batch"):
+            batch_cache = copy.deepcopy(shared_cache)
+            # Repeat the cache once per prompt of the batch
+            batch_cache.reorder_cache(torch.zeros(len(rows), dtype=torch.long, device=model.device))
+            question_tokens = torch.tensor([prompt_ids[row_number][shared_length:] for row_number in rows], device=model.device)
+            prompt_outputs = model(input_ids=question_tokens, past_key_values=batch_cache, use_cache=True, logits_to_keep=1)
+            first_token_log_probs = F.log_softmax(prompt_outputs.logits[:, -1, :].float(), dim=-1)
+
+            for label_number, label_tokens in enumerate(label_ids):
+                label_score = first_token_log_probs[:, label_tokens[0]].clone()
+                if len(label_tokens) > 1:
+                    previous_tokens = torch.tensor([label_tokens[:-1]] * len(rows), device=model.device)
+                    label_outputs = model(input_ids=previous_tokens,
+                                          past_key_values=copy.deepcopy(prompt_outputs.past_key_values),
+                                          use_cache=True)
+                    next_log_probs = F.log_softmax(label_outputs.logits.float(), dim=-1)
+                    for position, token_id in enumerate(label_tokens[1:]):
+                        label_score += next_log_probs[:, position, token_id]
+                log_scores[rows, label_number] = label_score.cpu()
+            if not torch.isfinite(log_scores[rows]).all():
+                raise ValueError("Some scores are not numbers. The model may not work in float16.")
+
+    return torch.softmax(log_scores, dim=1), log_scores
+
+
+def load_model(model_id: str, **model_options) -> Tuple[Any, Any]:
+    """
+    Loads a model in 8-bit and its tokenizer, ready for scoring.
+
+    Stops if some weights are missing from the downloaded files, because the library would otherwise
+    fill them with random numbers and only show a warning.
+    """
+    # Ministral 3 also reads images, and the library has no text-only class for its files
+    model_class = AutoModelForImageTextToText if 'Ministral-3' in model_id else AutoModelForCausalLM
+    model, loading_info = model_class.from_pretrained(
+        model_id,
+        device_map="auto",
+        quantization_config=BitsAndBytesConfig(load_in_8bit=True),
+        attn_implementation="eager",
+        output_loading_info=True,
+        **model_options
+    )
+    if loading_info['missing_keys']:
+        raise ValueError(f"{model_id}: weights missing from the files, for example {sorted(loading_info['missing_keys'])[:3]}")
+
+    if 'Ministral-3' in model_id:
+        # The library warns that this tokenizer splits some words wrongly without the flag
+        tokenizer = AutoTokenizer.from_pretrained(model_id, fix_mistral_regex=True)
+        # The original template adds a long system prompt with today's date, which the other models do not get.
+        # This is the same format without it.
+        tokenizer.chat_template = "{{ bos_token }}{% for message in messages %}[INST]{{ message['content'] }}[/INST]{% endfor %}"
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(model_id)
+    tokenizer.pad_token = tokenizer.eos_token
+    tokenizer.padding_side = "left"
+    model.eval()
+    return model, tokenizer
